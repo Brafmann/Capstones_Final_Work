@@ -1,0 +1,265 @@
+---
+title: "Eth Price Prediction - Capstones"
+author: "Roberto Brafmann"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+# Load all required libraries once
+library(tidyverse)   # includes dplyr, ggplot2, readr, tidyr...
+library(lubridate)   # for datetime handling
+library(zoo)         # rolling stats
+library(glmnet)      # ridge & lasso
+library(ranger)      # fast random forest
+library(xgboost)     # gradient boosting
+library(knitr)       # nice tables
+```
+
+# Introduction
+
+## Context and objectives  
+
+Ethereum (ETH) is the second largest cryptocurrency by market capitalization and one of the most traded digital assets in the world.  
+Unlike traditional stocks or commodities, Ethereum trades 24/7 across multiple exchanges, with **extremely high volatility** and **frequent price swings**.  
+
+Predicting the price of Ethereum is of great interest for several reasons:  
+
+- **Financial trading**: Traders and investors aim to anticipate price movements to maximize profits or minimize risks.  
+- **Blockchain adoption**: ETH price directly affects transaction fees (gas) and the adoption of decentralized applications (dApps).  
+- **Risk management**: Understanding volatility helps both institutional and retail investors to manage exposure.  
+- **Academic and technical challenge**: Cryptocurrency markets are considered less efficient and more unpredictable than traditional markets, making forecasting a difficult but fascinating problem.  
+
+The goal of this report is to predict the **next-hour closing price** of Ethereum using different machine learning models.  
+We start with a **baseline model** (simple assumption that the next price will equal the current price), and then compare it with **Linear Regression**, **Ridge**, **Lasso**, **Random Forest (Ranger)**, and **XGBoost**.  
+
+The dataset used contains **minute-level OHLCV (Open, High, Low, Close, Volume)** data, which we aggregate to an **hourly frequency**.  
+This aggregation reduces noise, removes microstructure effects of short-term fluctuations, and allows us to model medium-term price trends more effectively.  
+
+
+
+---
+---
+  
+
+# Download Dataset from Kaggle
+
+```{r}
+# IMPORTANT NOTE:
+# This dataset must be downloaded using the Kaggle API.
+# To make this script work, you need:
+# 1. Install Kaggle API (pip install kaggle)
+# 2. Place kaggle.json in ~/.kaggle
+# 3. Run: kaggle datasets download -d ethereum-historical-data.zip
+
+# Check if file exists
+if(!file.exists("ethereum-historical-data.zip")){
+  cat("\nPlease download ethereum-historical-data.zip manually from Kaggle.\n")
+}
+```
+
+# Extract Dataset
+```{r}
+# Unzip and load CSV
+zip_content <- unzip("ethereum-historical-data.zip", list = TRUE)
+
+# Select minute-level dataset
+csv_file <- zip_content$Name[grepl("ethusd_1min_ohlc.csv", zip_content$Name)][1]
+unzip("ethereum-historical-data.zip", files = csv_file, exdir = "data")
+
+# Load
+eth <- readr::read_csv(file.path("data", csv_file))
+head(eth)
+```
+
+# Standardize Column Names
+```{r}
+colnames(eth) <- tolower(gsub(" ", "_", colnames(eth)))
+head(eth)
+
+```
+
+# Handle Date Column
+```{r}
+library(lubridate)
+
+# Convert UNIX timestamp → datetime
+eth <- eth %>%
+  mutate(date = as_datetime(timestamp)) %>%
+  arrange(date)
+
+head(eth)
+
+```
+
+# Aggregate to Hourly Data
+```{r}
+# Aggregation reduces noise and makes prediction more stable
+eth_hourly <- eth %>%
+  mutate(hour = floor_date(date, "hour")) %>%
+  group_by(hour) %>%
+  summarise(
+    open = first(open),
+    high = max(high),
+    low  = min(low),
+    close = last(close),
+    volume = sum(volume)
+  ) %>%
+  ungroup()
+
+cat("Dataset aggregated to hourly frequency with", nrow(eth_hourly), "rows.\n")
+
+```
+
+# Feature Engineering
+```{r}
+library(zoo)
+
+eth_hourly <- eth_hourly %>%
+  mutate(
+    close_today = close,
+    close_lag1 = lag(close, 1),
+    close_lag2 = lag(close, 2),
+    return = (close - close_lag1)/close_lag1,
+    volatility = rollapply(return, width = 24, FUN = sd, fill = NA, align = "right"),
+    sma24 = rollapply(close, width = 24, FUN = mean, fill = NA, align = "right"),
+    sma72 = rollapply(close, width = 72, FUN = mean, fill = NA, align = "right"),
+    target = lead(close, 1)  # next-hour close
+  ) %>%
+  na.omit()
+
+head(eth_hourly)
+
+
+```
+
+# Train/Test Split
+```{r}
+n <- nrow(eth_hourly)
+train_index <- 1:floor(0.8 * n)
+
+train <- eth_hourly[train_index, ]
+test <- eth_hourly[-train_index, ]
+
+x_train <- as.matrix(train %>% select(close_today, close_lag1, close_lag2, return, volatility, sma24, sma72))
+y_train <- train$target
+
+x_test <- as.matrix(test %>% select(close_today, close_lag1, close_lag2, return, volatility, sma24, sma72))
+y_test <- test$target
+
+
+```
+
+# Metrics
+```{r}
+rmse <- function(actual, pred) sqrt(mean((actual - pred)^2))
+mae  <- function(actual, pred) mean(abs(actual - pred))
+mape <- function(actual, pred) mean(abs((actual - pred)/actual)) * 100
+r2   <- function(actual, pred) 1 - sum((actual-pred)^2) / sum((actual-mean(actual))^2)
+
+```
+
+# Models
+```{r}
+library(glmnet)
+library(ranger)
+library(xgboost)
+
+## Baseline
+pred_baseline <- test$close_today
+
+## Linear Regression
+lm_model <- lm(target ~ ., data = train %>% select(target, close_today, close_lag1, close_lag2, return, volatility, sma24, sma72))
+pred_lm <- predict(lm_model, newdata = test)
+
+## Ridge & Lasso
+set.seed(123)
+cv_ridge <- cv.glmnet(x_train, y_train, alpha = 0)
+cv_lasso <- cv.glmnet(x_train, y_train, alpha = 1)
+pred_ridge <- predict(cv_ridge, s = cv_ridge$lambda.min, newx = x_test)
+pred_lasso <- predict(cv_lasso, s = cv_lasso$lambda.min, newx = x_test)
+
+## Ranger RF
+rf_model <- ranger(y_train ~ ., data = as.data.frame(cbind(y_train, x_train)), num.trees = 200)
+pred_rf <- predict(rf_model, data = as.data.frame(x_test))$predictions
+
+## XGBoost
+dtrain <- xgb.DMatrix(data = x_train, label = y_train)
+dtest  <- xgb.DMatrix(data = x_test, label = y_test)
+
+params <- list(
+  objective = "reg:squarederror",
+  tree_method = "hist"
+)
+
+xgb_model <- xgboost(data = dtrain, nrounds = 300, params = params, verbose = 0)
+pred_xgb <- predict(xgb_model, dtest)
+
+```
+
+# Results Table
+```{r}
+
+results <- tibble(
+  Model = c("Baseline (Close_today)", "Linear Regression", "Ridge", "Lasso", "Ranger RF", "XGBoost"),
+  RMSE  = c(rmse(y_test, pred_baseline), rmse(y_test, pred_lm), rmse(y_test, pred_ridge),
+            rmse(y_test, pred_lasso), rmse(y_test, pred_rf), rmse(y_test, pred_xgb)),
+  MAE   = c(mae(y_test, pred_baseline), mae(y_test, pred_lm), mae(y_test, pred_ridge),
+            mae(y_test, pred_lasso), mae(y_test, pred_rf), mae(y_test, pred_xgb)),
+  MAPE  = c(mape(y_test, pred_baseline), mape(y_test, pred_lm), mape(y_test, pred_ridge),
+            mape(y_test, pred_lasso), mape(y_test, pred_rf), mape(y_test, pred_xgb)),
+  R2    = c(r2(y_test, pred_baseline), r2(y_test, pred_lm), r2(y_test, pred_ridge),
+            r2(y_test, pred_lasso), r2(y_test, pred_rf), r2(y_test, pred_xgb))
+)
+
+knitr::kable(results, digits = 3, caption = "Model Performance Comparison")
+
+```
+
+# Plot Predictions
+```{r}
+results_plot <- tibble(
+  Date = test$hour,
+  Actual = y_test,
+  Linear = pred_lm,
+  RF = pred_rf,
+  XGB = pred_xgb
+)
+
+results_plot %>%
+  pivot_longer(-Date, names_to = "Model", values_to = "Price") %>%
+  ggplot(aes(x = Date, y = Price, color = Model)) +
+  geom_line(linewidth = 0.6) +
+  labs(title = "Ethereum Price Prediction vs Actual", y = "ETH Price (USD)", x = "Date") +
+  theme_minimal()
+
+```
+
+# Discussion
+
+## WHY ARE RESULTS TOO GOOD?
+
+Ethereum prices are highly autocorrelated (yesterday’s price strongly predicts today’s).
+
+Using lags means models are essentially copying last price, which explains the very high R²
+
+Market shocks (regulation, hacks, news) are NOT captured by OHLC data
+
+Pure OHLC modeling ignores blockchain-specific indicators (on-chain activity, wallets, gas fees)
+
+Therefore, despite high metrics, the models are NOT reliable for real trading
+
+
+# Conclusion
+
+Baseline and simple models already achieve very high accuracy due to autocorrelation
+
+Ridge/Lasso did not improve results significantly
+
+RF and XGBoost slightly improved RMSE but still rely on lagged prices
+
+Real world Ethereum price prediction requires external data
+
+Using OHLC only data makes it almost impossible to capture sudden blockchain events
+
+
